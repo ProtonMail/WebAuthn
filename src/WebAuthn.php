@@ -3,6 +3,7 @@
 namespace lbuchs\WebAuthn;
 use lbuchs\WebAuthn\Binary\ByteBuffer;
 require_once 'WebAuthnException.php';
+require_once 'CoseAlgorithm.php';
 require_once 'Binary/ByteBuffer.php';
 require_once 'Attestation/AttestationObject.php';
 require_once 'Attestation/AuthenticatorData.php';
@@ -31,15 +32,18 @@ class WebAuthn {
     private $_caFiles;
     private $_formats;
     private $_androidKeyHashes;
+    private $_algorithms;
 
     /**
      * Initialize a new WebAuthn server
      * @param string $rpName the relying party name
      * @param string $rpId the relying party ID = the domain name
      * @param bool $useBase64UrlEncoding true to use base64 url encoding for binary data in json objects. Default is a RFC 1342-Like serialized string.
+     * @param int[]|null $allowedAlgorithms COSE algorithms (see CoseAlgorithm) accepted for new credentials, in order of preference.
+     *                                      Default: CoseAlgorithm::DEFAULT, skipping those not available on this installation.
      * @throws WebAuthnException
      */
-    public function __construct($rpName, $rpId, $allowedFormats=null, $useBase64UrlEncoding=false) {
+    public function __construct($rpName, $rpId, $allowedFormats=null, $useBase64UrlEncoding=false, $allowedAlgorithms=null) {
         $this->_rpName = $rpName;
         $this->_rpId = $rpId;
         $this->_rpIdHash = \hash('sha256', $rpId, true);
@@ -65,6 +69,28 @@ class WebAuthn {
         if (!$this->_formats || $invalidFormats) {
             throw new WebAuthnException('invalid formats on construct: ' . implode(', ', $invalidFormats));
         }
+
+        // default: previously hardcoded algorithms, as far as available
+        if (!is_array($allowedAlgorithms)) {
+            $allowedAlgorithms = \array_filter(CoseAlgorithm::DEFAULT, [CoseAlgorithm::class, 'isAvailable']);
+        }
+        $this->_algorithms = \array_values(\array_unique($allowedAlgorithms));
+
+        // validate algorithms
+        $invalidAlgorithms = \array_filter($this->_algorithms, function ($alg) {
+            return !\in_array($alg, CoseAlgorithm::SUPPORTED, true) || !CoseAlgorithm::isAvailable($alg);
+        });
+        if (!$this->_algorithms || $invalidAlgorithms) {
+            throw new WebAuthnException('invalid algorithms on construct: ' . implode(', ', $invalidAlgorithms));
+        }
+    }
+
+    /**
+     * returns the COSE algorithms accepted for new credentials, in order of preference
+     * @return int[]
+     */
+    public function getAllowedAlgorithms() {
+        return $this->_algorithms;
     }
 
     /**
@@ -186,27 +212,13 @@ class WebAuthn {
         // supported algorithms
         $args->publicKey->pubKeyCredParams = [];
 
-        if (function_exists('sodium_crypto_sign_verify_detached') || \in_array('ed25519', \openssl_get_curve_names(), true)) {
+        foreach ($this->_algorithms as $alg) {
             $tmp = new \stdClass();
             $tmp->type = 'public-key';
-            $tmp->alg = -8; // EdDSA
+            $tmp->alg = $alg;
             $args->publicKey->pubKeyCredParams[] = $tmp;
             unset ($tmp);
         }
-
-        if (\in_array('prime256v1', \openssl_get_curve_names(), true)) {
-            $tmp = new \stdClass();
-            $tmp->type = 'public-key';
-            $tmp->alg = -7; // ES256
-            $args->publicKey->pubKeyCredParams[] = $tmp;
-            unset ($tmp);
-        }
-
-        $tmp = new \stdClass();
-        $tmp->type = 'public-key';
-        $tmp->alg = -257; // RS256
-        $args->publicKey->pubKeyCredParams[] = $tmp;
-        unset ($tmp);
 
         // if there are root certificates added, we need direct attestation to validate
         // against the root certificate. If there are no root-certificates added,
@@ -363,6 +375,12 @@ class WebAuthn {
         // 9. Verify that the RP ID hash in authData is indeed the SHA-256 hash of the RP ID expected by the RP.
         if (!$attestationObject->validateRpIdHash($this->_rpIdHash)) {
             throw new WebAuthnException('invalid rpId hash', WebAuthnException::INVALID_RELYING_PARTY);
+        }
+
+        // 16. Verify that the "alg" parameter in the credential public key in authData
+        //     matches the alg attribute of one of the items in options.pubKeyCredParams.
+        if (!\in_array($attestationObject->getAuthenticatorData()->getPublicKeyAlgorithm(), $this->_algorithms, true)) {
+            throw new WebAuthnException('credential public key algorithm not allowed', WebAuthnException::ALGORITHM_NOT_ALLOWED);
         }
 
         // 14. Verify that attStmt is a correct attestation statement, conveying a valid attestation signature
@@ -709,6 +727,11 @@ class WebAuthn {
             throw new WebAuthnException('public key invalid', WebAuthnException::INVALID_PUBLIC_KEY);
         }
 
-        return \openssl_verify($dataToVerify, $signature, $publicKey, OPENSSL_ALGO_SHA256) === 1;
+        // ECDSA keys sign with the hash matching their curve (ES384: P-384, ES512: P-521)
+        $digests = ['secp384r1' => OPENSSL_ALGO_SHA384, 'secp521r1' => OPENSSL_ALGO_SHA512];
+        $details = \openssl_pkey_get_details($publicKey);
+        $digest = $digests[$details['ec']['curve_name'] ?? ''] ?? OPENSSL_ALGO_SHA256;
+
+        return \openssl_verify($dataToVerify, $signature, $publicKey, $digest) === 1;
     }
 }

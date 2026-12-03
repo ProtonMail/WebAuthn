@@ -17,8 +17,8 @@ class Packed extends FormatBase {
         // check packed data
         $attStmt = $this->_attestationObject['attStmt'];
 
-        if (!\array_key_exists('alg', $attStmt) || $this->_getCoseAlgorithm($attStmt['alg']) === null) {
-            throw new WebAuthnException('unsupported alg: ' . $attStmt['alg'], WebAuthnException::INVALID_DATA);
+        if (!\is_int($attStmt['alg'] ?? null) || $this->_getCoseAlgorithm($attStmt['alg']) === null) {
+            throw new WebAuthnException('unsupported alg: ' . \json_encode($attStmt['alg'] ?? null), WebAuthnException::INVALID_DATA);
         }
 
         if (!\array_key_exists('sig', $attStmt) || !\is_object($attStmt['sig']) || !($attStmt['sig'] instanceof ByteBuffer)) {
@@ -130,10 +130,20 @@ class Packed extends FormatBase {
         $dataToVerify = $this->_authenticatorData->getBinary();
         $dataToVerify .= $clientDataHash;
 
-        $publicKey = $this->_authenticatorData->getPublicKeyPem();
+        // Validate that alg matches the algorithm of the credentialPublicKey in authenticatorData.
+        if ($this->_alg !== $this->_authenticatorData->getPublicKeyAlgorithm()) {
+            return false;
+        }
+
+        $publicKey = \openssl_pkey_get_public($this->_authenticatorData->getPublicKeyPem());
+        if ($publicKey === false) {
+            throw new WebAuthnException('invalid public key: ' . \openssl_error_string(), WebAuthnException::INVALID_PUBLIC_KEY);
+        }
+
+        $coseAlgorithm = $this->_getCoseAlgorithm($this->_alg);
 
         // check certificate
-        return \openssl_verify($dataToVerify, $this->_signature, $publicKey, OPENSSL_ALGO_SHA256) === 1;
+        return \openssl_verify($dataToVerify, $this->_signature, $publicKey, $coseAlgorithm->openssl) === 1;
     }
 }
 
