@@ -22,6 +22,21 @@ See /_test for a simple usage of this library. Check [webauthn.lubu.ch](https://
 > [!NOTE]
 > This library supports authenticators that are signed with an X.509 certificate or that are self-attested. ECDAA is not supported.
 
+### Supported credential algorithms
+* EdDSA (-8), Ed25519 only &#x2705;
+* ES256 (-7), P-256 &#x2705;
+* ES384 (-35), P-384 &#x2705;
+* ES512 (-36), P-521 &#x2705;
+* RS256 (-257) &#x2705;
+
+EdDSA, ES256 and RS256 are accepted by default. Pass the accepted ones, in order of preference, as the last constructor
+argument: they are advertised in `pubKeyCredParams`, and `processCreate()` rejects credentials using any other one
+(`WebAuthnException::ALGORITHM_NOT_ALLOWED`). Already registered credentials keep working in `processGet()`.
+
+```php
+$webAuthn = new WebAuthn($rpName, $rpId, null, false, [CoseAlgorithm::ES512, CoseAlgorithm::ES384, CoseAlgorithm::RS256]);
+```
+
 ## Workflow
 
              JAVASCRIPT            |          SERVER

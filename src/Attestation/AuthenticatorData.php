@@ -35,7 +35,15 @@ class AuthenticatorData {
     // EC2 key type
     private static $_EC2_TYPE = 2;
     private static $_EC2_ES256 = -7;
-    private static $_EC2_P256 = 1;
+    private static $_EC2_ES384 = -35;
+    private static $_EC2_ES512 = -36;
+
+    // EC2 curve per algorithm: COSE curve, coordinate length, DER encoded curve OID
+    private static $_EC2_CURVES = [
+        -7  => ['crv' => 1, 'name' => 'P-256', 'length' => 32, 'oid' => "\x2A\x86\x48\xCE\x3D\x03\x01\x07"], // 1.2.840.10045.3.1.7 prime256v1
+        -35 => ['crv' => 2, 'name' => 'P-384', 'length' => 48, 'oid' => "\x2B\x81\x04\x00\x22"],             // 1.3.132.0.34 secp384r1
+        -36 => ['crv' => 3, 'name' => 'P-521', 'length' => 66, 'oid' => "\x2B\x81\x04\x00\x23"],             // 1.3.132.0.35 secp521r1
+    ];
 
     // RSA key type
     private static $_RSA_TYPE = 3;
@@ -141,6 +149,18 @@ class AuthenticatorData {
     }
 
     /**
+     * returns the COSE algorithm identifier of the public key
+     * @return int
+     * @throws WebAuthnException
+     */
+    public function getPublicKeyAlgorithm() {
+        if (!($this->_attestedCredentialData instanceof \stdClass) || !isset($this->_attestedCredentialData->credentialPublicKey)) {
+            throw  new WebAuthnException('credential data not included in authenticator data', WebAuthnException::INVALID_DATA);
+        }
+        return $this->_attestedCredentialData->credentialPublicKey->alg;
+    }
+
+    /**
      * returns the public key in U2F format
      * @return string
      * @throws WebAuthnException
@@ -149,12 +169,10 @@ class AuthenticatorData {
         if (!($this->_attestedCredentialData instanceof \stdClass) || !isset($this->_attestedCredentialData->credentialPublicKey)) {
             throw  new WebAuthnException('credential data not included in authenticator data', WebAuthnException::INVALID_DATA);
         }
-        if (($this->_attestedCredentialData->credentialPublicKey->kty ?? null) !== self::$_EC2_TYPE) {
+        if (($this->_attestedCredentialData->credentialPublicKey->alg ?? null) !== self::$_EC2_ES256) {
             throw new WebAuthnException('signature algorithm not ES256', WebAuthnException::INVALID_PUBLIC_KEY);
         }
-        return "\x04" . // ECC uncompressed
-                $this->_attestedCredentialData->credentialPublicKey->x .
-                $this->_attestedCredentialData->credentialPublicKey->y;
+        return $this->_getEc2Point();
     }
 
     /**
@@ -216,13 +234,24 @@ class AuthenticatorData {
      * @return string
      */
     private function _getEc2Der() {
+        $curve = self::$_EC2_CURVES[$this->_attestedCredentialData->credentialPublicKey->alg];
         return $this->_der_sequence(
             $this->_der_sequence(
                 $this->_der_oid("\x2A\x86\x48\xCE\x3D\x02\x01") . // OID 1.2.840.10045.2.1 ecPublicKey
-                $this->_der_oid("\x2A\x86\x48\xCE\x3D\x03\x01\x07")  // 1.2.840.10045.3.1.7 prime256v1
+                $this->_der_oid($curve['oid'])
             ) .
-            $this->_der_bitString($this->getPublicKeyU2F())
+            $this->_der_bitString($this->_getEc2Point())
         );
+    }
+
+    /**
+     * Returns the uncompressed EC2 point
+     * @return string
+     */
+    private function _getEc2Point() {
+        return "\x04" . // ECC uncompressed
+                $this->_attestedCredentialData->credentialPublicKey->x .
+                $this->_attestedCredentialData->credentialPublicKey->y;
     }
 
     /**
@@ -322,16 +351,22 @@ class AuthenticatorData {
      */
     private function _readCredentialPublicKey($binary, $offset, &$endOffset) {
         $enc = CborDecoder::decodeInPlace($binary, $offset, $endOffset);
+        if (!\is_array($enc) || !isset($enc[self::$_COSE_KTY], $enc[self::$_COSE_ALG])) {
+            throw new WebAuthnException('invalid COSE key', WebAuthnException::INVALID_PUBLIC_KEY);
+        }
 
-        // COSE key-encoded elliptic curve public key in EC2 format
+        // COSE key-encoded public key
         $credPKey = new \stdClass();
         $credPKey->kty = $enc[self::$_COSE_KTY];
         $credPKey->alg = $enc[self::$_COSE_ALG];
 
         switch ($credPKey->alg) {
-            case self::$_EC2_ES256: $this->_readCredentialPublicKeyES256($credPKey, $enc); break;
+            case self::$_EC2_ES256:
+            case self::$_EC2_ES384:
+            case self::$_EC2_ES512: $this->_readCredentialPublicKeyEC2($credPKey, $enc); break;
             case self::$_RSA_RS256: $this->_readCredentialPublicKeyRS256($credPKey, $enc); break;
             case self::$_OKP_EDDSA: $this->_readCredentialPublicKeyEDDSA($credPKey, $enc); break;
+            default: throw new WebAuthnException('unsupported signature algorithm', WebAuthnException::INVALID_PUBLIC_KEY);
         }
 
         return $credPKey;
@@ -372,15 +407,15 @@ class AuthenticatorData {
     }
 
     /**
-     * extract ES256 informations from cose
+     * extract ES256, ES384 and ES512 informations from cose
      * @param \stdClass $credPKey
      * @param \stdClass $enc
      * @throws WebAuthnException
      */
-    private function _readCredentialPublicKeyES256(&$credPKey, $enc) {
-        $credPKey->crv = $enc[self::$_COSE_CRV];
-        $credPKey->x   = $enc[self::$_COSE_X] instanceof ByteBuffer ? $enc[self::$_COSE_X]->getBinaryString() : null;
-        $credPKey->y   = $enc[self::$_COSE_Y] instanceof ByteBuffer ? $enc[self::$_COSE_Y]->getBinaryString() : null;
+    private function _readCredentialPublicKeyEC2(&$credPKey, $enc) {
+        $credPKey->crv = $enc[self::$_COSE_CRV] ?? null;
+        $credPKey->x   = ($enc[self::$_COSE_X] ?? null) instanceof ByteBuffer ? $enc[self::$_COSE_X]->getBinaryString() : null;
+        $credPKey->y   = ($enc[self::$_COSE_Y] ?? null) instanceof ByteBuffer ? $enc[self::$_COSE_Y]->getBinaryString() : null;
         unset ($enc);
 
         // Validation
@@ -388,19 +423,17 @@ class AuthenticatorData {
             throw new WebAuthnException('public key not in EC2 format', WebAuthnException::INVALID_PUBLIC_KEY);
         }
 
-        if ($credPKey->alg !== self::$_EC2_ES256) {
-            throw new WebAuthnException('signature algorithm not ES256', WebAuthnException::INVALID_PUBLIC_KEY);
+        // the curve is bound to the algorithm, as authenticators and WebAuthn L3 pair them
+        $curve = self::$_EC2_CURVES[$credPKey->alg];
+        if ($credPKey->crv !== $curve['crv']) {
+            throw new WebAuthnException('curve not ' . $curve['name'], WebAuthnException::INVALID_PUBLIC_KEY);
         }
 
-        if ($credPKey->crv !== self::$_EC2_P256) {
-            throw new WebAuthnException('curve not P-256', WebAuthnException::INVALID_PUBLIC_KEY);
-        }
-
-        if (\strlen($credPKey->x) !== 32) {
+        if ($credPKey->x === null || \strlen($credPKey->x) !== $curve['length']) {
             throw new WebAuthnException('Invalid X-coordinate', WebAuthnException::INVALID_PUBLIC_KEY);
         }
 
-        if (\strlen($credPKey->y) !== 32) {
+        if ($credPKey->y === null || \strlen($credPKey->y) !== $curve['length']) {
             throw new WebAuthnException('Invalid Y-coordinate', WebAuthnException::INVALID_PUBLIC_KEY);
         }
     }

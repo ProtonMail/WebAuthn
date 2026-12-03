@@ -130,13 +130,20 @@ class Packed extends FormatBase {
         $dataToVerify = $this->_authenticatorData->getBinary();
         $dataToVerify .= $clientDataHash;
 
+        // Validate that alg matches the algorithm of the credentialPublicKey in authenticatorData.
+        if ($this->_alg !== $this->_authenticatorData->getPublicKeyAlgorithm()) {
+            return false;
+        }
+
         $publicKey = \openssl_pkey_get_public($this->_authenticatorData->getPublicKeyPem());
         if ($publicKey === false) {
             throw new WebAuthnException('invalid public key: ' . \openssl_error_string(), WebAuthnException::INVALID_PUBLIC_KEY);
         }
 
+        $coseAlgorithm = $this->_getCoseAlgorithm($this->_alg);
+
         // check certificate
-        return \openssl_verify($dataToVerify, $this->_signature, $publicKey, OPENSSL_ALGO_SHA256) === 1;
+        return \openssl_verify($dataToVerify, $this->_signature, $publicKey, $coseAlgorithm->openssl) === 1;
     }
 }
 
